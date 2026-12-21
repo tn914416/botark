@@ -1,0 +1,40 @@
+name: Build Unsigned iOS IPA
+
+on:
+  workflow_dispatch: # 允許在 GitHub 網頁上手動點擊執行
+  push:
+    branches: [ main, master ] # 推送到主分支時自動觸發（如不需要可刪除此段）
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode version
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+      - name: Build unsigned .app
+        run: |
+          xcodebuild -project ios/BotArk/BotArk.xcodeproj \
+            -scheme BotArk \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package into .ipa
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/*.app Payload/
+          zip -r BotArk-unsigned.ipa Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BotArk-unsigned-ipa
+          path: BotArk-unsigned.ipa

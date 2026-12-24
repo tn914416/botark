@@ -25,8 +25,8 @@ import org.junit.Test
 class DesktopBridgeClientTest {
     @Test
     fun advertisesOrcaPlatformAndRoomCreateCapabilities() {
-        // The desktop only syncs Orca entries and advertises room creation / decisions to capable clients.
-        val expectedCaps = "caps=orca-platform-v1,room-create-v1,decisions-v1"
+        // The desktop only syncs Orca entries and advertises room creation / decisions / secret input to capable clients.
+        val expectedCaps = "caps=orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1"
         assertEquals(expectedCaps, DesktopBridgeClient.CAPS_QUERY)
         val bridge = bridgeResponding { 200 }
         assertEquals(
@@ -48,6 +48,16 @@ class DesktopBridgeClientTest {
         assertEquals(
             "http://127.0.0.1:19472/api/mobile/v1/decisions/hermes:acc_1:req%2F1/decide",
             bridge.decisionUrl(desktop, "hermes:acc_1:req/1")
+        )
+        // The scheme is never guessed from the port number: even 443/8443
+        // stay plain http/ws until pairing carries an explicit scheme.
+        assertEquals(
+            "http://127.0.0.1:443/api/mobile/v1/pair?$expectedCaps",
+            bridge.pairUrl("127.0.0.1", 443)
+        )
+        assertTrue(
+            bridge.webSocketUrl(desktop.copy(port = 8443))
+                .startsWith("ws://127.0.0.1:8443/")
         )
     }
 
@@ -264,8 +274,8 @@ class DesktopBridgeClientTest {
     }
 
     private fun bridgeResponding(
-        status: (Request) -> Int,
-        responseBody: (Request) -> String = { "" }
+        responseBody: (Request) -> String = { "" },
+        status: (Request) -> Int
     ) = DesktopBridgeClient(
         OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()

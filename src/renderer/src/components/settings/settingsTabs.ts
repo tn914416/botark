@@ -13,6 +13,8 @@ export const PLATFORM_SETTINGS_ENTRIES = [
   { id: 'grok', tab: 'grok-accounts', desc: 'Sand PKCE' },
   { id: 'hark', tab: 'hark-accounts', desc: 'Project workspace' },
   { id: 'gemini', tab: 'gemini-accounts', desc: 'Gemini API Key' },
+  { id: 'qwen', tab: 'qwen-accounts', desc: 'Qwen API Key' },
+  { id: 'doubao', tab: 'doubao-accounts', desc: 'Doubao API Key' },
   { id: 'gemini-web', tab: 'gemini-web-accounts', desc: 'Gemini Web · Gems' },
   { id: 'hermes', tab: 'hermes-accounts', desc: 'Local gateway' },
   { id: 'antigravity', tab: 'antigravity-accounts', desc: 'Google Cloud' },
@@ -34,4 +36,8 @@ export function isBotConnectionsTab(tab: SettingsTab): boolean {
 
 export function platformSettingsEntryForTab(tab: SettingsTab): PlatformSettingsEntry | undefined {
   return PLATFORM_SETTINGS_ENTRIES.find((entry) => entry.tab === tab)
+}
+
+export function defaultSettingsTabForPlatform(platformId: PlatformId | undefined): SettingsTab {
+  return PLATFORM_SETTINGS_ENTRIES.find((entry) => entry.id === platformId)?.tab ?? 'muse-accounts'
 }

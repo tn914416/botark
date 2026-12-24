@@ -5,13 +5,18 @@ import { shallow } from 'zustand/shallow'
 import { adapterRegistry } from '@adapters/registry'
 import { AdapterError, type AttachmentMeta, type ConnectionStatus, type IncomingMessage, type PlatformId, type SendReceipt } from '@adapters/types'
 import { createId } from '@shared/id'
+import { classifyOutboxSendError, outboxMessageId, outboxQueueKey, type OutboxPauseReason } from '@shared/outbox'
 import type { MobileSendCommand, MobileSendResult } from '@shared/mobileSync'
 import { asObj, trimStr } from '@shared/parse'
 import { createSeed } from '@/data/seed'
+import { desktopNotice } from '@/lib/desktopCopy'
 import { t } from '@/lib/i18n'
+import { buildWorkspaceNavigationItems, localRoomsSnapshot } from '@/lib/workspaceNavigation'
 import type { AccountDraft, Bot, BotAccount, BotGroup, ChatMessage, ChatReplyTarget, NewBotInput } from '@/types'
-import { getEventBot } from '@/services/sessionEvents'
+import { clearActiveTurnSessions, getEventBot, hasActiveTurnSession, trackActiveTurnSession } from '@/services/sessionEvents'
 import { usePeerSelection } from '@/services/peerSelection'
+import { usePeerSyncState } from '@/services/peerSyncBridge'
+import { usePeerRoomPrefs } from '@/components/peers/peerRoomPrefs'
 import {
   disambiguateDsBotName, disambiguateGrokBotName, dsBotNamesForOtherAccounts, grokNamesForOtherAccounts,
   isCuePlaceholderAgentId, isGenericDsBotName, isGenericGrokName, materializeAccounts,
@@ -23,6 +28,7 @@ import {
   SEND_STILL_PENDING_TEXT, SEND_TIMEOUT_TEXT, SendTimeoutError, withTimeout
 } from './delivery'
 import { createShardedWorkspaceStorage } from './workspaceStorage'
+import { useDsBotSecretsStore } from './dsBotSecretsStore'
 import {
   antigravityHistory, cueHistory, dotHistory, dsBotHistory, geminiWebHistory, grokHistory, harkHistory, hermesHistory, mergeHydratedMessages, orcaHistory,
   mergeIncomingReply, mergeReplyDelta, museHistory, reconcileOrcaHistory, sameChatMessage, type HydratedMergeOptions
@@ -30,6 +36,26 @@ import {
 import { historyRefreshCoordinator, historyScopeKey, type HistoryRefreshReason } from './historyRefresh'
 import { cancelPlatformTurn } from './platformCancel'
 import { markStalledReply, replyWatchdog } from './replyWatchdog'
+import { useOutboxStore } from './outboxStore'
+
+export interface SendOutboxMessageInput {
+  itemId: string
+  accountId: string
+  sessionId?: string
+  agentId?: string
+  text: string
+  attachments?: AttachmentMeta[]
+  replyToId?: string
+  replyQuote?: string
+}
+
+export interface DeliverOutcome {
+  ok: boolean
+  accepted: boolean
+  messageId?: string
+  error?: string
+  failureKind?: 'busy-offline' | 'auth' | 'adapter-error' | 'superseded' | 'stopped'
+}
 
 export { poolAccountIds, PROXY_POOL_PLATFORMS, proxyPoolArgsForAccounts, uniqueBotName } from './botNaming'
 export { cancelPlatformTurn } from './platformCancel'
@@ -59,7 +85,8 @@ function partializeWorkspace(state: BotHubState) {
     webSessionByBot: state.webSessionByBot,
     infoPanelOpen: state.infoPanelOpen,
     sidebarCollapsed: state.sidebarCollapsed,
-    sidebarWidth: state.sidebarWidth
+    sidebarWidth: state.sidebarWidth,
+    conversationEpochs: state.conversationEpochs
   }
 }
 
@@ -110,6 +137,9 @@ export interface BotHubState {
   typing: Record<string, boolean>
   /** Per-account Muse agent.status phrase. */
   activity: Record<string, import('@/types').BotActivity>
+  /** Non-persisted per-bot conversation generation; bumped whenever the open session/draft is switched or reset. */
+  conversationEpochs: Record<string, number>
+  getConversationEpoch: (botId: string) => number
   selectedBotId: string | null
   collapsedGroups: Record<string, boolean>
   infoPanelOpen: boolean
@@ -136,6 +166,8 @@ export interface BotHubState {
   webSessionTargetUrl: string | null
   /** Open the unified Workspace Canvas (Needs you + Working now + Artifacts) in the main pane. */
   canvasOpen: boolean
+  /** Active Workspace lens; notifications use it to know whether the Decision Inbox is visible. */
+  canvasLens: 'overview' | 'artifacts'
   /** Open the dedicated Grok Bot-style Settings view in the main pane. */
   settingsOpen: boolean
   settingsTab:
@@ -147,6 +179,8 @@ export interface BotHubState {
     | 'grok-accounts'
     | 'hark-accounts'
     | 'gemini-accounts'
+    | 'qwen-accounts'
+    | 'doubao-accounts'
     | 'gemini-web-accounts'
     | 'hermes-accounts'
     | 'antigravity-accounts'
@@ -160,12 +194,14 @@ export interface BotHubState {
     | 'mobile-sync'
     | 'peer-sync'
     | 'proxy-pool'
+    | 'schedules'
   /** Active document/article opened in the right-side Split-Pane Document Canvas. */
   activeDocument: import('@/components/chat/NativeDocumentDialog').NativeDocumentTarget | null
   /** Per-bot pending quote-reply target shown in Composer. */
   replyingTo: Record<string, ChatReplyTarget | undefined>
   hermesSessionErrors: Record<string, string | undefined>
   chatActionErrors: Record<string, string | undefined>
+  museNewSessionErrors: Record<string, MuseNewSessionError | undefined>
   /** Per-account Grok agentIds explicitly removed from sidebar so auto-sync respects user deletion until manual sync. */
   dismissedGrokAgents: Record<string, string[]>
   /** Per-account DS Bot target ids (`bot:<id>` / `room:<id>`) explicitly removed from sidebar until manual sync. */
@@ -198,6 +234,7 @@ export interface BotHubState {
   closeWebSession: () => void
   openCanvas: () => void
   closeCanvas: () => void
+  setCanvasLens: (lens: 'overview' | 'artifacts') => void
   setSettingsOpen: (
     open: boolean,
     tab?:
@@ -209,6 +246,8 @@ export interface BotHubState {
       | 'grok-accounts'
       | 'hark-accounts'
       | 'gemini-accounts'
+      | 'qwen-accounts'
+      | 'doubao-accounts'
       | 'gemini-web-accounts'
       | 'hermes-accounts'
       | 'antigravity-accounts'
@@ -222,6 +261,7 @@ export interface BotHubState {
       | 'mobile-sync'
       | 'peer-sync'
       | 'proxy-pool'
+      | 'schedules'
   ) => void
   openPalette: (query?: string) => void
   closePalette: () => void
@@ -240,11 +280,24 @@ export interface BotHubState {
 
   // Conversation
   sendMessage: (botId: string, text: string, attachments?: AttachmentMeta[]) => Promise<void>
+  /** Idempotent scheduled-prompt send through the standard deliver() pipeline. */
+  sendScheduledMessage: (
+    botId: string,
+    text: string,
+    clientMessageId: string,
+    scheduleId?: string
+  ) => Promise<{ ok: boolean; messageId?: string; error?: string }>
+  /** Idempotent queued follow-up send through deliver(), deduped by outbox item id. */
+  sendOutboxMessage: (
+    botId: string,
+    input: SendOutboxMessageInput,
+    hooks?: { onAccepted?: () => void }
+  ) => Promise<DeliverOutcome>
   queueMobileMessage: (command: MobileSendCommand) => MobileSendResult
   retryMessage: (botId: string, messageId: string) => Promise<void>
   receiveMessage: (message: IncomingMessage) => void
   /** Upsert a streaming assistant bubble (same id updated as deltas arrive). */
-  applyMessageDelta: (messageId: string, conversationId: string, accountId: string, text: string, widgets?: import('@/types').ChatOptionWidget[], tools?: import('@/types').ChatToolCall[], media?: import('@/types').ChatMediaPart[], richWidgets?: import('@/types').ChatRichWidget[]) => void
+  applyMessageDelta: (messageId: string, conversationId: string, accountId: string, text: string, widgets?: import('@/types').ChatOptionWidget[], tools?: import('@/types').ChatToolCall[], media?: import('@/types').ChatMediaPart[], richWidgets?: import('@/types').ChatRichWidget[], sessionId?: string) => void
   setTyping: (botId: string, isTyping: boolean) => void
   finishReply: (botId: string, stalled?: boolean) => void
   setActivity: (accountId: string, activity: import('@/types').BotActivity | null) => void
@@ -261,6 +314,12 @@ export interface BotHubState {
   switchGeminiSession: (botId: string, sessionId: string) => Promise<void>
   startNewGeminiSession: (botId: string) => Promise<void>
   deleteGeminiSession: (botId: string, sessionId: string) => Promise<void>
+  switchQwenSession: (botId: string, sessionId: string) => Promise<void>
+  startNewQwenSession: (botId: string) => Promise<void>
+  deleteQwenSession: (botId: string, sessionId: string) => Promise<void>
+  switchDoubaoSession: (botId: string, sessionId: string) => Promise<void>
+  startNewDoubaoSession: (botId: string) => Promise<void>
+  deleteDoubaoSession: (botId: string, sessionId: string) => Promise<void>
   switchHermesSession: (botId: string, sessionId: string) => Promise<void>
   startNewHermesSession: (botId: string) => Promise<boolean>
   switchAntigravitySession: (botId: string, sessionId: string) => Promise<void>
@@ -348,6 +407,39 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? formatDeliveryError(error, 'Something went wrong.') : 'Something went wrong.'
 }
 
+export type MuseNewSessionError =
+  | { kind: 'unavailable' }
+  | { kind: 'no-session-id' }
+  | { kind: 'provider'; raw: string }
+
+function unwrapMuseNewSessionReason(raw: string): string {
+  const stripped = formatDeliveryError(raw).trim()
+  const jsonStart = stripped.indexOf('{')
+  if (jsonStart >= 0) {
+    try {
+      const parsed = asObj(JSON.parse(stripped.slice(jsonStart)))
+      const errObj = asObj(parsed?.['error']) ?? parsed
+      const detail = trimStr(errObj?.['message']) || trimStr(errObj?.['code'])
+      if (detail) return detail
+    } catch {
+      /* not a JSON payload */
+    }
+  }
+  return stripped
+}
+
+export function describeMuseNewSessionReason(error: MuseNewSessionError): string {
+  if (error.kind === 'unavailable') return t('Muse connection unavailable')
+  if (error.kind === 'no-session-id') return t('Muse returned no session ID')
+  return desktopNotice(unwrapMuseNewSessionReason(error.raw)) || t('Muse returned no session ID')
+}
+
+export function formatMuseNewSessionError(error: MuseNewSessionError): string {
+  return `${t('Could not start a new conversation. {reason}', { reason: describeMuseNewSessionReason(error) })} ${
+    t('Your current chat is still open. Retry to create a separate conversation, or choose one from the session list.')
+  }`
+}
+
 function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
   if (!(key in record)) return record
   const { [key]: _removed, ...rest } = record
@@ -388,10 +480,27 @@ export const useBotStore = create<BotHubState>()(
 
   // An account or session can be selected again while an earlier request for it is still pending.
   const sessionSelections = new Map<string, symbol>()
+  const museNewSessionInFlight = new Map<string, { selection: symbol; promise: Promise<void> }>()
+  const nextConversationEpoch = (epochs: Record<string, number> | undefined, botId: string): Record<string, number> => ({
+    ...epochs,
+    [botId]: (epochs && Object.hasOwn(epochs, botId) ? epochs[botId]! : 0) + 1
+  })
   const markSessionSelection = (botId: string) => {
+    museNewSessionInFlight.delete(botId)
     const selection = Symbol()
     sessionSelections.set(botId, selection)
+    set((state) => ({ conversationEpochs: nextConversationEpoch(state.conversationEpochs, botId) }))
     return selection
+  }
+  const adoptAllocatedDraftSession = (
+    botId: string,
+    accountId: string,
+    previousSessionId: string | undefined,
+    sessionId: string | undefined
+  ) => {
+    if (previousSessionId || !sessionId) return
+    const epoch = get().getConversationEpoch(botId)
+    void useOutboxStore.getState().rebindDraftSession(botId, accountId, epoch, sessionId).catch(() => undefined)
   }
   const isCurrentSession = (bot: Bot, selection: symbol | undefined): boolean => {
     if (sessionSelections.get(bot.id) !== selection) return false
@@ -403,6 +512,8 @@ export const useBotStore = create<BotHubState>()(
   // Keep the previous transcript visible during a manual history load. The
   // baseline identifies which messages are from that transcript at commit.
   const transcriptTransitions = new Map<string, { sessionId: string; previous: ChatMessage[] }>()
+  let deliveryBindingOrder = 0
+  const latestSessionBindingByBot = new Map<string, { selection: symbol | undefined; order: number }>()
   const finalizedReplies = new WeakSet<ChatMessage>()
   const accountGenerations = new Map<string, symbol>()
   const cueRosterGenerations = new Map<string, symbol>()
@@ -411,7 +522,24 @@ export const useBotStore = create<BotHubState>()(
   const accountCleanup = new Map<string, Promise<void>>()
   let workspaceGeneration = Symbol()
   let credentialCleanup: Promise<void> | undefined
-  const invalidateAccount = (id: string) => accountGenerations.set(id, Symbol())
+  const invalidateAccount = (id: string) => {
+    accountGenerations.set(id, Symbol())
+    const affected = new Set(get().bots.filter((b) => b.activeAccountId === id).map((b) => b.id))
+    for (const botId of affected) {
+      museNewSessionInFlight.delete(botId)
+      sessionSelections.set(botId, Symbol())
+    }
+    if (!affected.size) return
+    set((state) => {
+      let chatActionErrors = state.chatActionErrors
+      let museNewSessionErrors = state.museNewSessionErrors
+      for (const botId of affected) {
+        chatActionErrors = omitKey(chatActionErrors, botId)
+        museNewSessionErrors = omitKey(museNewSessionErrors, botId)
+      }
+      return { chatActionErrors, museNewSessionErrors }
+    })
+  }
   const watchAccount = (id: string) => {
     const generation = accountGenerations.get(id)
     const workspace = workspaceGeneration
@@ -471,26 +599,41 @@ export const useBotStore = create<BotHubState>()(
     return { typing, activity, accounts }
   }
 
-  const clearedSession = (state: BotHubState, bot: Bot) => ({
-    ...clearedTurn(state, bot),
-    replyingTo: omitKey(state.replyingTo, bot.id),
-    chatActionErrors: omitKey(state.chatActionErrors, bot.id)
-  })
+  const clearedSession = (state: BotHubState, bot: Bot) => {
+    clearActiveTurnSessions(bot.id)
+    latestSessionBindingByBot.delete(bot.id)
+    return {
+      ...clearedTurn(state, bot),
+      conversationEpochs: nextConversationEpoch(state.conversationEpochs, bot.id),
+      replyingTo: omitKey(state.replyingTo, bot.id),
+      chatActionErrors: omitKey(state.chatActionErrors, bot.id),
+      museNewSessionErrors: omitKey(state.museNewSessionErrors, bot.id)
+    }
+  }
+
+  const isBotChatVisible = (state: BotHubState, botId: string): boolean => {
+    if (state.selectedBotId !== botId) return false
+    if (state.settingsOpen || state.canvasOpen || state.webSessionOpen) return false
+    if (typeof document === 'undefined') return true
+    if (document.visibilityState === 'hidden') return false
+    if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false
+    return true
+  }
 
   const withIncomingReply = (
     state: BotHubState, bot: Bot, list: ChatMessage[], isNew: boolean, accounts = state.accounts
   ) => {
-    const selected = state.selectedBotId === bot.id
+    const viewing = isBotChatVisible(state, bot.id)
     const accountId = bot.activeAccountId
     const account = accounts[accountId]
-    if (account && isNew) {
-      const unread = selected ? 0 : (account.unread ?? 0) + 1
+    if (account && isNew && !viewing) {
+      const unread = (account.unread ?? 0) + 1
       if (unread !== (account.unread ?? 0)) accounts = { ...accounts, [accountId]: { ...account, unread } }
     }
     return {
       accounts,
       messages: { ...state.messages, [bot.id]: list },
-      bots: isNew && !selected
+      bots: isNew && !viewing
         ? state.bots.map((b) => b.id === bot.id ? { ...b, unread: b.unread + 1 } : b)
         : state.bots
     }
@@ -608,11 +751,18 @@ export const useBotStore = create<BotHubState>()(
 
   const setChatActionError = (botId: string, error?: string) =>
     set((state) => {
-      if (state.chatActionErrors[botId] === error) return state
+      if (state.chatActionErrors[botId] === error && !state.museNewSessionErrors[botId]) return state
       return {
-        chatActionErrors: error ? { ...state.chatActionErrors, [botId]: error } : omitKey(state.chatActionErrors, botId)
+        chatActionErrors: error ? { ...state.chatActionErrors, [botId]: error } : omitKey(state.chatActionErrors, botId),
+        museNewSessionErrors: omitKey(state.museNewSessionErrors, botId)
       }
     })
+
+  const setMuseNewSessionError = (botId: string, error: MuseNewSessionError) =>
+    set((state) => ({
+      chatActionErrors: { ...state.chatActionErrors, [botId]: formatMuseNewSessionError(error) },
+      museNewSessionErrors: { ...state.museNewSessionErrors, [botId]: error }
+    }))
 
   const reportHistoryError = (bot: Bot, selection: symbol, error: unknown) => {
     if (isCurrentSession(bot, selection)) setChatActionError(bot.id, errorMessage(error))
@@ -647,6 +797,8 @@ export const useBotStore = create<BotHubState>()(
               : platformId === 'dot' ? bridge?.dot
               : platformId === 'hark' ? bridge?.hark
               : platformId === 'gemini' ? bridge?.gemini
+              : platformId === 'qwen' ? bridge?.qwen
+              : platformId === 'doubao' ? bridge?.doubao
               : platformId === 'hermes' ? bridge?.hermes
               : platformId === 'antigravity' ? bridge?.antigravity
               : platformId === 'gemini-web' ? bridge?.geminiWeb
@@ -908,6 +1060,28 @@ export const useBotStore = create<BotHubState>()(
             applyHydrated(hydrated)
             return
           }
+          case 'qwen': {
+            if (!bot.activeSessionId || !bridge.qwen?.getHistory) return
+            const history = await bridge.qwen.getHistory(accountId, bot.activeSessionId)
+            applyHydrated(history.map((message) => ({
+              ...message,
+              botId: bot.id,
+              accountId,
+              delivery: message.role === 'user' ? 'sent' as const : undefined
+            })))
+            return
+          }
+          case 'doubao': {
+            if (!bot.activeSessionId || !bridge.doubao?.getHistory) return
+            const history = await bridge.doubao.getHistory(accountId, bot.activeSessionId)
+            applyHydrated(history.map((message) => ({
+              ...message,
+              botId: bot.id,
+              accountId,
+              delivery: message.role === 'user' ? 'sent' as const : undefined
+            })))
+            return
+          }
           case 'hermes': {
             if (!bot.activeSessionId || !bridge.hermes?.rpc) return
             const res = await bridge.hermes.rpc({ accountId, op: 'getSessionMessages', sessionId: bot.activeSessionId })
@@ -944,23 +1118,48 @@ export const useBotStore = create<BotHubState>()(
   const attempts = createDeliveryAttempts()
   const orcaDeliveryAborts = new Map<string, Set<AbortController>>()
 
+  const pauseBotOutboxQueue = async (
+    botId: string,
+    accountId: string,
+    reason: OutboxPauseReason,
+    detail?: string
+  ): Promise<void> => {
+    const key = outboxQueueKey({ kind: 'bot', botId, accountId })
+    const outbox = useOutboxStore.getState()
+    const queue = Object.hasOwn(outbox.queues, key) ? outbox.queues[key] : undefined
+    if (!queue || queue.items.length === 0 || queue.paused?.reason === reason) return
+    try {
+      await outbox.pause(key, reason, detail)
+    } catch {
+      /* best-effort local pause */
+    }
+  }
+
   /** Hand a stored user message to the bot's platform adapter. */
-  const deliver = async (botId: string, messageId: string, retry = false) => {
+  const deliver = async (
+    botId: string,
+    messageId: string,
+    retry = false,
+    hooks?: { onAccepted?: () => void }
+  ): Promise<DeliverOutcome> => {
     const state = get()
     const bot = state.bots.find((b) => b.id === botId)
     const message = state.messages[botId]?.find((m) => m.id === messageId)
     if (!bot || !message || bot.activeAccountId !== message.accountId ||
-        (message.agentId && message.agentId !== bot.selectedAgentId)) return
+        (message.agentId && message.agentId !== bot.selectedAgentId)) {
+      return { ok: false, accepted: false, messageId }
+    }
 
     const adapter = adapterRegistry.get(bot.platformId)
     if (!adapter) {
-      updateMessage(botId, messageId, { delivery: 'failed', error: 'This platform is not available yet.' })
-      return
+      const error = 'This platform is not available yet.'
+      updateMessage(botId, messageId, { delivery: 'failed', error })
+      return { ok: false, accepted: false, messageId, error, failureKind: 'adapter-error' }
     }
 
     const key = JSON.stringify([botId, messageId])
     const attempt = attempts.begin(key)
-    if (!attempt) return
+    if (!attempt) return { ok: false, accepted: false, messageId }
     const abortController = bot.platformId === 'orca' || bot.platformId === 'today' ? new AbortController() : undefined
     if (abortController) {
       let controllers = orcaDeliveryAborts.get(botId)
@@ -982,15 +1181,28 @@ export const useBotStore = create<BotHubState>()(
     const isCurrent = () => attempts.isCurrent(key, attempt) && accountIsCurrent() &&
       get().messages[botId]?.some((m) => m.id === messageId && m.accountId === message.accountId)
     const selection = sessionSelections.get(botId)
+    const bindingOrder = ++deliveryBindingOrder
+    latestSessionBindingByBot.set(botId, { selection, order: bindingOrder })
     if (retry) updateMessage(botId, messageId, { delivery: 'sending', error: undefined })
+
+    const bindActiveSendSession = (sessionId?: string) => {
+      if (!sessionId || !isCurrent()) return
+      const latest = latestSessionBindingByBot.get(botId)
+      if (!latest || latest.selection !== selection || latest.order !== bindingOrder) return
+      const loading = transcriptTransitions.get(botId)
+      if (isCurrentSession(bot, selection) && (!loading || loading.sessionId !== bot.activeSessionId)) {
+        trackActiveTurnSession(botId, message.accountId, sessionId)
+        if (sessionId !== bot.activeSessionId) {
+          const previousSessionId = get().bots.find((b) => b.id === botId)?.activeSessionId
+          patchBot(botId, () => ({ activeSessionId: sessionId }))
+          adoptAllocatedDraftSession(botId, message.accountId, previousSessionId, sessionId)
+        }
+      }
+    }
 
     const applyReceipt = (receipt: SendReceipt) => {
       if (!isCurrent()) return
-      const loading = transcriptTransitions.get(botId)
-      if (receipt.sessionId && receipt.sessionId !== bot.activeSessionId && isCurrentSession(bot, selection) &&
-          (!loading || loading.sessionId !== bot.activeSessionId)) {
-        patchBot(botId, () => ({ activeSessionId: receipt.sessionId }))
-      }
+      bindActiveSendSession(receipt.sessionId)
       const current = get().messages[botId]?.find((m) => m.id === messageId)
       if (current?.delivery !== 'sent') {
         updateMessage(botId, messageId, receipt.noReply
@@ -1003,9 +1215,11 @@ export const useBotStore = create<BotHubState>()(
 
     let accepted = false
     let timedOut = false
-    const onAccepted = () => {
+    const onAccepted = (sessionId?: string) => {
       if (accepted || !isCurrent()) return
       accepted = true
+      bindActiveSendSession(sessionId)
+      hooks?.onAccepted?.()
       const current = get().messages[botId]?.find((m) => m.id === messageId)
       if (current?.delivery === 'sending') updateMessage(botId, messageId, { delivery: 'accepted', error: undefined })
       ensureAccountLive(message.accountId, 'online', { onlyFrom: ['offline', 'error'] })
@@ -1068,16 +1282,44 @@ export const useBotStore = create<BotHubState>()(
           }
         }
       )
+      if (!accepted) {
+        accepted = true
+        hooks?.onAccepted?.()
+      }
       applyReceipt(receipt)
+      return {
+        ok: !receipt.noReply,
+        accepted: true,
+        messageId,
+        ...(receipt.noReply ? { error: NO_REPLY_TEXT } : {})
+      }
     } catch (error) {
       timedOut = error instanceof SendTimeoutError
       applyError(error)
+      const detail = errorMessage(error)
+      const failureKind: NonNullable<DeliverOutcome['failureKind']> = isSupersededTurnError(error)
+        ? 'superseded'
+        : (abortController?.signal.aborted || (error instanceof Error && error.name === 'AbortError'))
+          ? 'stopped'
+          : timedOut
+            ? 'adapter-error'
+            : classifyOutboxSendError(error)
+      if (!hooks && (failureKind === 'auth' || failureKind === 'adapter-error')) {
+        await pauseBotOutboxQueue(botId, message.accountId, failureKind === 'auth' ? 'auth' : 'adapter-error', detail)
+      }
+      return { ok: false, accepted: accepted || failureKind === 'superseded', messageId, error: detail, failureKind }
     } finally {
       if (!timedOut) finish()
     }
   }
 
-  const enqueueUserMessage = (bot: Bot, text: string, attachments?: AttachmentMeta[], clientMessageId?: string) => {
+  const enqueueUserMessage = (
+    bot: Bot,
+    text: string,
+    attachments?: AttachmentMeta[],
+    clientMessageId?: string,
+    scheduleId?: string
+  ) => {
     const botId = bot.id
     const replyTarget = clientMessageId ? undefined : get().replyingTo[botId]
     const message: ChatMessage = {
@@ -1090,7 +1332,8 @@ export const useBotStore = create<BotHubState>()(
       createdAt: Date.now(),
       delivery: 'sending',
       ...(replyTarget ? { replyToId: replyTarget.entryId, replyQuote: replyTarget.quote } : {}),
-      attachments: attachments?.length ? attachments : undefined
+      attachments: attachments?.length ? attachments : undefined,
+      ...(scheduleId ? { scheduleId } : {})
     }
     set((state) => {
       const { [botId]: _clearedReply, ...restReplies } = state.replyingTo
@@ -1106,6 +1349,11 @@ export const useBotStore = create<BotHubState>()(
     ...seed,
     typing: {},
     activity: {},
+    conversationEpochs: {},
+    getConversationEpoch: (botId) => {
+      const epochs = get().conversationEpochs
+      return epochs && Object.hasOwn(epochs, botId) ? epochs[botId]! : 0
+    },
     selectedBotId: seed.bots[0]?.id ?? null,
     collapsedGroups: {},
     infoPanelOpen: true,
@@ -1122,12 +1370,14 @@ export const useBotStore = create<BotHubState>()(
     webSessionByBot: {},
     webSessionTargetUrl: null,
     canvasOpen: false,
+    canvasLens: 'overview',
     settingsOpen: false,
     settingsTab: 'overview',
     activeDocument: null,
     replyingTo: {},
     hermesSessionErrors: {},
     chatActionErrors: {},
+    museNewSessionErrors: {},
     dismissedGrokAgents: {},
     dismissedDsBotAgents: {},
 
@@ -1368,9 +1618,11 @@ export const useBotStore = create<BotHubState>()(
       }
     },
 
-    openCanvas: () => set({ canvasOpen: true, settingsOpen: false }),
+    openCanvas: () => set({ canvasOpen: true, settingsOpen: false, canvasLens: 'overview' }),
 
     closeCanvas: () => set({ canvasOpen: false }),
+
+    setCanvasLens: (canvasLens) => set({ canvasLens }),
 
     setSettingsOpen: (open, tab) =>
       set((state) => ({
@@ -1386,11 +1638,34 @@ export const useBotStore = create<BotHubState>()(
 
     selectAdjacentBot: (offset) => {
       const state = get()
-      const ordered = state.groups.flatMap((g) => state.bots.filter((b) => b.groupId === g.id))
+      const ordered = buildWorkspaceNavigationItems({
+        groups: state.groups,
+        bots: state.bots,
+        localRooms: localRoomsSnapshot(),
+        peerRooms: usePeerSyncState.getState?.().state?.rooms ?? [],
+        peerPinned: usePeerRoomPrefs.getState?.().pinned ?? {}
+      })
       if (ordered.length === 0) return
-      const index = ordered.findIndex((b) => b.id === state.selectedBotId)
+      const selectedPeerRoomId = usePeerSelection.getState().selectedRoomId
+      const index = ordered.findIndex((item) =>
+        item.kind === 'peerRoom'
+          ? selectedPeerRoomId === item.id
+          : state.selectedBotId === item.id
+      )
       const next = ordered[(index + offset + ordered.length) % ordered.length]
-      if (next) get().selectBot(next.id)
+      if (!next) return
+      if (next.kind === 'peerRoom') {
+        usePeerSelection.getState().selectRoom(next.id)
+        set({
+          selectedBotId: null,
+          settingsOpen: false,
+          canvasOpen: false,
+          webSessionOpen: false,
+          webSessionTargetUrl: null
+        })
+      } else {
+        get().selectBot(next.id)
+      }
     },
 
     addBot: (input) => {
@@ -1565,13 +1840,111 @@ export const useBotStore = create<BotHubState>()(
       if (bot.platformId === 'gemini') {
         await Promise.all(orphaned.map((id) => electronBridge()?.gemini?.clearHistory(id)))
       }
+      if (bot.platformId === 'qwen') {
+        await Promise.all(orphaned.map((id) => electronBridge()?.qwen?.clearHistory(id)))
+      }
+      if (bot.platformId === 'doubao') {
+        await Promise.all(orphaned.map((id) => electronBridge()?.doubao?.clearHistory(id)))
+      }
     },
 
     sendMessage: async (botId, text, attachments) => {
       const bot = get().bots.find((b) => b.id === botId)
       const trimmed = text.trim()
       if (!bot || (!trimmed && !attachments?.length)) return
-      await deliver(botId, enqueueUserMessage(bot, trimmed, attachments))
+      const replyTarget = get().replyingTo[botId]
+      const messageId = enqueueUserMessage(bot, trimmed, attachments)
+      const outcome = await deliver(botId, messageId)
+      if (outcome.ok || outcome.accepted || outcome.failureKind !== 'busy-offline') return
+      const current = get().messages[botId]?.find((m) => m.id === messageId)
+      if (!current || current.delivery !== 'failed') return
+      const latestBot = get().bots.find((b) => b.id === botId) ?? bot
+      try {
+        await useOutboxStore.getState().enqueue(
+          {
+            id: createId('out'),
+            target: {
+              kind: 'bot',
+              botId,
+              accountId: latestBot.activeAccountId,
+              ...(latestBot.activeSessionId ? { sessionId: latestBot.activeSessionId } : {}),
+              ...(latestBot.selectedAgentId ? { agentId: latestBot.selectedAgentId } : {}),
+              ...(latestBot.hermesSessionKey ? { hermesSessionKey: latestBot.hermesSessionKey } : {})
+            },
+            text: trimmed,
+            ...(attachments?.length ? { attachments } : {}),
+            ...(replyTarget ? { replyToId: replyTarget.entryId, replyQuote: replyTarget.quote } : {})
+          },
+          { draftEpoch: get().getConversationEpoch(botId) }
+        )
+        get().deleteMessages(botId, [messageId])
+      } catch {
+        /* leave the failed message bubble with its Retry action if persistence fails */
+      }
+    },
+
+    sendScheduledMessage: async (botId, text, clientMessageId, scheduleId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      if (!bot) return { ok: false, error: 'Bot no longer exists' }
+      const trimmed = text.trim()
+      if (!trimmed) return { ok: false, error: 'Message text is required' }
+      const existing = get().messages[botId]?.find((m) => m.id === clientMessageId)
+      if (existing) {
+        if (existing.role !== 'user' || existing.text !== trimmed) {
+          return { ok: false, error: 'Message ID is already in use' }
+        }
+        if (existing.delivery === 'sent' || existing.delivery === 'accepted' || existing.delivery === 'sending') {
+          return { ok: true, messageId: existing.id }
+        }
+      }
+      const messageId = existing
+        ? existing.id
+        : enqueueUserMessage(bot, trimmed, undefined, clientMessageId, scheduleId)
+      await deliver(botId, messageId, Boolean(existing))
+      const after = get().messages[botId]?.find((m) => m.id === messageId)
+      if (after?.delivery === 'failed' || after?.delivery === 'no-reply' || after?.delivery === 'superseded') {
+        return { ok: false, messageId, error: after.error || 'Scheduled message failed to send' }
+      }
+      return { ok: true, messageId }
+    },
+
+    sendOutboxMessage: async (botId, input, hooks) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      if (!bot) return { ok: false, accepted: false, error: 'Bot no longer exists', failureKind: 'adapter-error' }
+      const trimmed = input.text.trim()
+      if (!trimmed && !input.attachments?.length) {
+        return { ok: false, accepted: false, error: 'Message text is required', failureKind: 'adapter-error' }
+      }
+      const messageId = outboxMessageId(input.itemId)
+      const existing = get().messages[botId]?.find((m) => m.id === messageId)
+      if (existing) {
+        if (existing.role !== 'user') {
+          return { ok: false, accepted: false, messageId, error: 'Message ID is already in use', failureKind: 'adapter-error' }
+        }
+        if (existing.delivery !== 'failed') {
+          hooks?.onAccepted?.()
+          return { ok: existing.delivery !== 'no-reply', accepted: true, messageId }
+        }
+        return deliver(botId, messageId, true, hooks)
+      }
+      const agentId = input.agentId ?? bot.selectedAgentId
+      const message: ChatMessage = {
+        id: messageId,
+        botId,
+        accountId: input.accountId,
+        ...(agentId ? { agentId } : {}),
+        role: 'user',
+        text: trimmed,
+        createdAt: Date.now(),
+        delivery: 'sending',
+        ...(input.replyToId ? { replyToId: input.replyToId } : {}),
+        ...(input.replyQuote ? { replyQuote: input.replyQuote } : {}),
+        attachments: input.attachments?.length ? input.attachments : undefined
+      }
+      set((state) => ({
+        messages: { ...state.messages, [botId]: [...(state.messages[botId] ?? []), message] }
+      }))
+      return deliver(botId, messageId, false, hooks)
     },
 
     queueMobileMessage: ({ botId, text, clientMessageId, attachments }) => {
@@ -1633,7 +2006,8 @@ export const useBotStore = create<BotHubState>()(
       await deliver(botId, messageId, true)
     },
 
-    receiveMessage: (incoming) =>
+    receiveMessage: (incoming) => {
+      let adoptedDraft: { botId: string; accountId: string; previous: string | undefined; sessionId: string } | undefined
       set((state) => {
         const targetBot = getEventBot(state.bots, incoming.accountId, incoming.conversationId, incoming.sessionId)
         if (!targetBot) return state
@@ -1646,9 +2020,17 @@ export const useBotStore = create<BotHubState>()(
         const message = mergeIncomingReply(prev, incoming, targetBot, authoritative)
         const liveAccounts = applyAccountLive(state.accounts, incoming.accountId, 'online', ['offline', 'error'])
         const accounts = applySettleAccountBusy(liveAccounts, state.activity, state.typing, state.bots, incoming.accountId, botId)
+        const adoptSession = incoming.sessionId && incoming.sessionId !== targetBot.activeSessionId &&
+          hasActiveTurnSession(botId, incoming.accountId, incoming.sessionId)
+        if (adoptSession && !targetBot.activeSessionId && incoming.sessionId) {
+          adoptedDraft = { botId, accountId: incoming.accountId, previous: targetBot.activeSessionId, sessionId: incoming.sessionId }
+        }
+        const bots = adoptSession
+          ? state.bots.map((b) => b.id === botId ? { ...b, activeSessionId: incoming.sessionId } : b)
+          : state.bots
         if (prev && sameChatMessage(prev, message)) {
           finalizedReplies.add(prev)
-          return accounts === state.accounts ? state : { accounts }
+          return accounts === state.accounts && bots === state.bots ? state : { accounts, bots }
         }
         finalizedReplies.add(message)
         let nextList: ChatMessage[]
@@ -1658,29 +2040,43 @@ export const useBotStore = create<BotHubState>()(
         } else {
           nextList = clearNoReplyFlag([...list, message], incoming.accountId)
         }
-        return withIncomingReply(state, targetBot, nextList, existingIdx < 0, accounts)
-      }),
+        const next = withIncomingReply(state, targetBot, nextList, existingIdx < 0, accounts)
+        return bots === state.bots ? next : { ...next, bots }
+      })
+      if (adoptedDraft) {
+        adoptAllocatedDraftSession(adoptedDraft.botId, adoptedDraft.accountId, adoptedDraft.previous, adoptedDraft.sessionId)
+      }
+    },
 
-    applyMessageDelta: (messageId, conversationId, accountId, text, widgets, tools, media, richWidgets) =>
+    applyMessageDelta: (messageId, conversationId, accountId, text, widgets, tools, media, richWidgets, sessionId) => {
+      let adoptedDraft: { botId: string; accountId: string; previous: string | undefined; sessionId: string } | undefined
       set((state) => {
-        const targetBot = getEventBot(state.bots, accountId, conversationId)
+        const targetBot = getEventBot(state.bots, accountId, conversationId, sessionId)
         if (!targetBot) return state
         const botId = targetBot.id
         historyRefreshCoordinator.touchLive(botId)
         const list = state.messages[botId] ?? []
         const existingIdx = findMessageIndex(list, messageId, accountId)
         const liveAccounts = applyAccountLive(state.accounts, accountId, 'busy', ['offline', 'error'])
+        const adoptSession = sessionId && sessionId !== targetBot.activeSessionId &&
+          hasActiveTurnSession(botId, accountId, sessionId)
+        if (adoptSession && !targetBot.activeSessionId && sessionId) {
+          adoptedDraft = { botId, accountId, previous: targetBot.activeSessionId, sessionId }
+        }
+        const bots = adoptSession
+          ? state.bots.map((b) => b.id === botId ? { ...b, activeSessionId: sessionId } : b)
+          : state.bots
         if (existingIdx >= 0) {
           const prevMsg = list[existingIdx]!
           const finalized = finalizedReplies.has(prevMsg)
           const message = mergeReplyDelta(prevMsg, { text, widgets, tools, media, richWidgets }, finalized)
           if (message === prevMsg) {
-            return liveAccounts === state.accounts ? state : { accounts: liveAccounts }
+            return liveAccounts === state.accounts && bots === state.bots ? state : { accounts: liveAccounts, bots }
           }
           if (finalized) finalizedReplies.add(message)
           const updated = list.slice()
           updated[existingIdx] = message
-          return { accounts: liveAccounts, messages: { ...state.messages, [botId]: updated } }
+          return { accounts: liveAccounts, bots, messages: { ...state.messages, [botId]: updated } }
         }
         const message: ChatMessage = {
           id: messageId,
@@ -1695,8 +2091,13 @@ export const useBotStore = create<BotHubState>()(
           media: media?.length ? media : undefined,
           richWidgets: richWidgets?.length ? richWidgets : undefined
         }
-        return withIncomingReply(state, targetBot, clearNoReplyFlag([...list, message], accountId), true, liveAccounts)
-      }),
+        const next = withIncomingReply(state, targetBot, clearNoReplyFlag([...list, message], accountId), true, liveAccounts)
+        return bots === state.bots ? next : { ...next, bots }
+      })
+      if (adoptedDraft) {
+        adoptAllocatedDraftSession(adoptedDraft.botId, adoptedDraft.accountId, adoptedDraft.previous, adoptedDraft.sessionId)
+      }
+    },
 
     setTyping: (botIdOrAccountId, isTyping) =>
       set((state) => {
@@ -1871,7 +2272,10 @@ export const useBotStore = create<BotHubState>()(
     cancelGeneration: async (botId) => {
       const bot = get().bots.find((b) => b.id === botId)
       if (!bot) return
+      await pauseBotOutboxQueue(botId, bot.activeAccountId, 'stopped')
       const selection = sessionSelections.get(botId)
+      latestSessionBindingByBot.delete(botId)
+      clearActiveTurnSessions(botId)
       get().finishReply(botId)
       setChatActionError(botId)
       if (bot.platformId === 'orca' || bot.platformId === 'today') {
@@ -1901,23 +2305,49 @@ export const useBotStore = create<BotHubState>()(
       commitHistory(target, selection, before, museHistory(rows, botId, bot.activeAccountId), { turnMediaDedup: true })
     },
 
-    startNewMuseSession: async (botId) => {
-      const bot = get().bots.find((b) => b.id === botId)
-      if (!bot || bot.platformId !== 'meta-muse') return
-      const selection = markSessionSelection(botId)
-      const bridge = electronBridge()
-      setChatActionError(botId)
-      try {
-        if (!bridge?.muse?.startSession) throw new Error(t('Muse connection unavailable'))
-        const res = await bridge.muse.startSession(bot.activeAccountId)
-        const id = res?.sessionId
-        if (typeof id !== 'string' || !id.trim()) throw new Error(t('Muse returned no session ID'))
-        if (isCurrentSession(bot, selection)) setFreshSession(bot, id.trim())
-      } catch (error) {
-        if (isCurrentSession(bot, selection)) {
-          setChatActionError(botId, t('Could not start a new conversation. {reason}', { reason: errorMessage(error) }))
+    startNewMuseSession: (botId) => {
+      const cached = museNewSessionInFlight.get(botId)
+      if (cached && sessionSelections.get(botId) === cached.selection) return cached.promise
+      const selection = Symbol()
+      const run = (async () => {
+        const bot = get().bots.find((b) => b.id === botId)
+        if (!bot || bot.platformId !== 'meta-muse') return
+        const bridge = electronBridge()
+        // Reserve ordering without bumping conversationEpoch: if session.start fails we stay
+        // in the current conversation, so draft outbox items and in-flight ACK binding stay valid.
+        const previousSelection = sessionSelections.get(botId)
+        sessionSelections.set(botId, selection)
+        setChatActionError(botId)
+        const failStart = (error: MuseNewSessionError) => {
+          if (sessionSelections.get(botId) !== selection) return
+          if (previousSelection) sessionSelections.set(botId, previousSelection)
+          else sessionSelections.delete(botId)
+          // Muse chat.stream has no "create new session" flag; omitting session_id can post
+          // to the main conversation. Keep the current chat intact instead of faking a new one (#294).
+          setMuseNewSessionError(botId, error)
         }
-      }
+        if (!bridge?.muse?.startSession) {
+          failStart({ kind: 'unavailable' })
+          return
+        }
+        try {
+          const res = await bridge.muse.startSession(bot.activeAccountId)
+          if (!isCurrentSession(bot, selection)) return
+          const id = res?.sessionId
+          if (typeof id !== 'string' || !id.trim()) {
+            failStart({ kind: 'no-session-id' })
+            return
+          }
+          setFreshSession(bot, id.trim())
+        } catch (error) {
+          const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+          failStart({ kind: 'provider', raw })
+        }
+      })().finally(() => {
+        if (museNewSessionInFlight.get(botId)?.promise === run) museNewSessionInFlight.delete(botId)
+      })
+      museNewSessionInFlight.set(botId, { selection, promise: run })
+      return run
     },
 
     startNewGrokSession: async (botId) => {
@@ -2021,6 +2451,92 @@ export const useBotStore = create<BotHubState>()(
       const bot = get().bots.find((b) => b.id === botId)
       const api = electronBridge()?.gemini
       if (!bot || bot.platformId !== 'gemini' || !api) return
+      await api.deleteSession(bot.activeAccountId, sessionId)
+      const current = get().bots.find((b) => b.id === botId)
+      if (current?.activeAccountId === bot.activeAccountId && current.activeSessionId === sessionId) {
+        markSessionSelection(botId)
+        setFreshSession(current, undefined)
+      }
+    },
+
+    switchQwenSession: async (botId, sessionId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      const api = electronBridge()?.qwen
+      if (!bot || bot.platformId !== 'qwen' || !api) return
+      const selection = markSessionSelection(botId)
+      const history = await api.getHistory(bot.activeAccountId, sessionId)
+      if (!isCurrentSession(bot, selection)) return
+      const transition = beginHistorySelection(bot, sessionId)
+      const messages = history.map((message) => ({
+        ...message, botId, accountId: bot.activeAccountId,
+        delivery: message.role === 'user' ? 'sent' as const : undefined
+      }))
+      if (bot.activeSessionId === sessionId) {
+        commitHistory(transition.target, transition.selection, transition.before, messages)
+      } else {
+        transcriptTransitions.delete(botId)
+        historyRefreshCoordinator.markHydrated({ ...bot, activeSessionId: sessionId })
+        set((state) => ({ messages: { ...state.messages, [botId]: messages } }))
+      }
+    },
+
+    startNewQwenSession: async (botId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      const api = electronBridge()?.qwen
+      if (!bot || bot.platformId !== 'qwen' || !api) return
+      const selection = markSessionSelection(botId)
+      const session = await api.createSession(bot.activeAccountId)
+      if (isCurrentSession(bot, selection)) setFreshSession(bot, session.id)
+      else await api.deleteSession(bot.activeAccountId, session.id)
+    },
+
+    deleteQwenSession: async (botId, sessionId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      const api = electronBridge()?.qwen
+      if (!bot || bot.platformId !== 'qwen' || !api) return
+      await api.deleteSession(bot.activeAccountId, sessionId)
+      const current = get().bots.find((b) => b.id === botId)
+      if (current?.activeAccountId === bot.activeAccountId && current.activeSessionId === sessionId) {
+        markSessionSelection(botId)
+        setFreshSession(current, undefined)
+      }
+    },
+
+    switchDoubaoSession: async (botId, sessionId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      const api = electronBridge()?.doubao
+      if (!bot || bot.platformId !== 'doubao' || !api) return
+      const selection = markSessionSelection(botId)
+      const history = await api.getHistory(bot.activeAccountId, sessionId)
+      if (!isCurrentSession(bot, selection)) return
+      const transition = beginHistorySelection(bot, sessionId)
+      const messages = history.map((message) => ({
+        ...message, botId, accountId: bot.activeAccountId,
+        delivery: message.role === 'user' ? 'sent' as const : undefined
+      }))
+      if (bot.activeSessionId === sessionId) {
+        commitHistory(transition.target, transition.selection, transition.before, messages)
+      } else {
+        transcriptTransitions.delete(botId)
+        historyRefreshCoordinator.markHydrated({ ...bot, activeSessionId: sessionId })
+        set((state) => ({ messages: { ...state.messages, [botId]: messages } }))
+      }
+    },
+
+    startNewDoubaoSession: async (botId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      const api = electronBridge()?.doubao
+      if (!bot || bot.platformId !== 'doubao' || !api) return
+      const selection = markSessionSelection(botId)
+      const session = await api.createSession(bot.activeAccountId)
+      if (isCurrentSession(bot, selection)) setFreshSession(bot, session.id)
+      else await api.deleteSession(bot.activeAccountId, session.id)
+    },
+
+    deleteDoubaoSession: async (botId, sessionId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      const api = electronBridge()?.doubao
+      if (!bot || bot.platformId !== 'doubao' || !api) return
       await api.deleteSession(bot.activeAccountId, sessionId)
       const current = get().bots.find((b) => b.id === botId)
       if (current?.activeAccountId === bot.activeAccountId && current.activeSessionId === sessionId) {
@@ -2179,7 +2695,7 @@ export const useBotStore = create<BotHubState>()(
         const turn = changed ? clearedSession(state, bot) : undefined
         const accounts = turn?.accounts ?? state.accounts
         const account = accounts[accountId]
-        const resetSession = changed && (bot.platformId === 'gemini' || bot.platformId === 'gemini-web' || bot.platformId === 'hark' || bot.platformId === 'cue')
+        const resetSession = changed && (bot.platformId === 'gemini' || bot.platformId === 'qwen' || bot.platformId === 'doubao' || bot.platformId === 'gemini-web' || bot.platformId === 'hark' || bot.platformId === 'cue')
         return {
           ...turn,
           ...(resetSession ? { messages: { ...state.messages, [botId]: [] } } : {}),
@@ -2286,6 +2802,8 @@ export const useBotStore = create<BotHubState>()(
       flushWorkspacePersistence()
       await cleanup
       if (account.platformId === 'gemini') await electronBridge()?.gemini?.clearHistory(accountId)
+      if (account.platformId === 'qwen') await electronBridge()?.qwen?.clearHistory(accountId)
+      if (account.platformId === 'doubao') await electronBridge()?.doubao?.clearHistory(accountId)
     },
 
     setAccountStatus: (accountId, status, detail) => patchAccount(accountId, { status, statusDetail: detail }),
@@ -2327,6 +2845,14 @@ export const useBotStore = create<BotHubState>()(
         } else if (account.platformId === 'gemini' && isLive) {
           const owners = get().bots.filter((bot) => bot.activeAccountId === accountId && bot.activeSessionId)
           await Promise.all(owners.map((bot) => get().switchGeminiSession(bot.id, bot.activeSessionId!)
+            .catch((error) => { if (isCurrent()) setChatActionError(bot.id, errorMessage(error)) })))
+        } else if (account.platformId === 'qwen' && isLive) {
+          const owners = get().bots.filter((bot) => bot.activeAccountId === accountId && bot.activeSessionId)
+          await Promise.all(owners.map((bot) => get().switchQwenSession(bot.id, bot.activeSessionId!)
+            .catch((error) => { if (isCurrent()) setChatActionError(bot.id, errorMessage(error)) })))
+        } else if (account.platformId === 'doubao' && isLive) {
+          const owners = get().bots.filter((bot) => bot.activeAccountId === accountId && bot.activeSessionId)
+          await Promise.all(owners.map((bot) => get().switchDoubaoSession(bot.id, bot.activeSessionId!)
             .catch((error) => { if (isCurrent()) setChatActionError(bot.id, errorMessage(error)) })))
         } else if (account.platformId === 'antigravity' && isLive) {
           const bridge = electronBridge()
@@ -2816,6 +3342,7 @@ export const useBotStore = create<BotHubState>()(
       if (agents.length === 0) {
         agents = adapter.listCachedAgents?.(accountId) ?? []
       }
+      void useDsBotSecretsStore.getState().refresh(accountId).catch(() => undefined)
       if (!isCurrent()) return 0
 
       const state = get()
@@ -3362,6 +3889,7 @@ export const useBotStore = create<BotHubState>()(
           activity: nextState.activity,
           replyingTo: nextState.replyingTo,
           chatActionErrors: nextState.chatActionErrors,
+          museNewSessionErrors: nextState.museNewSessionErrors,
           accounts: {
             ...nextState.accounts,
             [accountId]: {
@@ -3536,6 +4064,7 @@ export const useBotStore = create<BotHubState>()(
       await electronBridge()?.gemini?.clearHistory('*')
       const fresh = createSeed()
       sessionSelections.clear()
+      museNewSessionInFlight.clear()
       pendingHarkSelections.clear()
       transcriptTransitions.clear()
       historyRefreshCoordinator.clear()
@@ -3549,8 +4078,10 @@ export const useBotStore = create<BotHubState>()(
         messages: fresh.messages,
         typing: {},
         activity: {},
+        conversationEpochs: {},
         hermesSessionErrors: {},
         chatActionErrors: {},
+        museNewSessionErrors: {},
         replyingTo: {},
         dismissedGrokAgents: {},
         dismissedDsBotAgents: {},
@@ -3570,8 +4101,18 @@ export const useBotStore = create<BotHubState>()(
     // Nothing is in flight after a restart; drop stale `sending`/`pending`.
     merge: (persisted, current) => {
       const restored = { ...current, ...sanitizePersisted((persisted ?? {}) as Partial<BotHubState>) }
+      const rawEpochs = restored.conversationEpochs
+      const conversationEpochs: Record<string, number> = {}
+      if (rawEpochs && typeof rawEpochs === 'object' && !Array.isArray(rawEpochs)) {
+        for (const [botId, value] of Object.entries(rawEpochs)) {
+          if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+            conversationEpochs[botId] = value
+          }
+        }
+      }
       return {
         ...restored,
+        conversationEpochs,
         webSessionOpen: restored.selectedBotId ? restored.webSessionByBot[restored.selectedBotId] === true : false
       }
     },

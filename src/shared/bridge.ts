@@ -1,5 +1,8 @@
 import type { CredentialVaultBridge } from './credentialVault'
 import type { DispatchMcpBridge } from './dispatchMcp'
+import type { NotificationsBridge } from './notifications'
+import type { OutboxBridge } from './outbox'
+import type { SchedulesBridge } from './schedules'
 import type {
   TodayAuthStatus,
   TodayImportRequest,
@@ -83,6 +86,8 @@ import type {
   DsBotMainEvent,
   DsBotRpcRequest,
   DsBotRpcResponse,
+  DsBotSecretWriteRequest,
+  DsBotSecretWriteResponse,
   GeminiWebAuthStatus,
   GeminiWebImportCredentialsRequest,
   GeminiWebMainEvent,
@@ -325,6 +330,7 @@ export interface DsBotBridge {
   listAccounts(): Promise<DsBotAuthStatus[]>
   clearAuth(accountId: string): Promise<DsBotAuthStatus>
   rpc(request: DsBotRpcRequest): Promise<DsBotRpcResponse>
+  secretWrite?(request: DsBotSecretWriteRequest): Promise<DsBotSecretWriteResponse>
   onEvent(listener: (event: DsBotMainEvent) => void): () => void
 }
 
@@ -375,6 +381,8 @@ export interface VaultBridge {
 
 export interface BotHubBridge {
   readonly gemini?: import('./gemini').GeminiBridge
+  readonly qwen?: import('./qwen').QwenBridge
+  readonly doubao?: import('./doubao').DoubaoBridge
   /** Node-style platform string, e.g. "darwin", "win32", "linux". */
   readonly platform: string
   readonly setDisplayLocale?: (locale: import('./displayLocale').DisplayLocale) => void
@@ -404,5 +412,8 @@ export interface BotHubBridge {
   readonly workspacePortal?: PortalBridge
   readonly dispatchMcp?: DispatchMcpBridge
   readonly credentialVault?: CredentialVaultBridge
+  readonly notifications?: NotificationsBridge
+  readonly schedules?: SchedulesBridge
+  readonly outbox?: OutboxBridge
   readonly vault?: VaultBridge
 }
